@@ -4,10 +4,9 @@ pub fn position_to_camera_space(camera: &Camera, position: glam::Vec3) -> glam::
     camera.rotation * (position - camera.position)
 }
 
-// TODO: Support other types
 // TODO: Error for mismatched size
 // TODO: Consider returning output instead of writing to it
-pub fn stereo_frames_to_interleaved(input: &[(f32, f32)], output: &mut [f32]) {
+pub fn stereo_frames_to_interleaved<T: Copy>(input: &[(T, T)], output: &mut [T]) {
     for (dst, &(left, right)) in output
         .chunks_exact_mut(2)
         .zip(input.iter()) {
