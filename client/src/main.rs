@@ -1,12 +1,12 @@
-use std::{io::{self, BufRead, BufReader}, net::{TcpListener, UdpSocket}, thread};
+use std::{net::UdpSocket, thread};
 use env_logger::Env;
 use log::{error, info, trace};
-use thiserror::Error;
 
 use crate::{audio::audio_thread, packet::Packet};
 
 mod packet;
 mod audio;
+mod util;
 
 const HOST: &str = "127.0.0.1:5555";
 

@@ -1,9 +1,10 @@
 use std::sync::mpsc::Receiver;
 
-use cpal::{BufferSize, Sample, SampleFormat, StreamConfig, traits::{DeviceTrait, HostTrait, StreamTrait}};
+use cpal::{BufferSize, SampleFormat, StreamConfig, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use log::{debug, error};
 
-use crate::packet::{Camera, Packet};
+use crate::{packet::Packet, util::{stereo_frames_to_interleaved, write_noise}};
+use crate::util::position_to_camera_space;
 
 #[derive(Debug, Clone)]
 struct VehicleData {
@@ -26,8 +27,6 @@ impl Default for AudioState {
 }
 
 pub fn audio_thread(game_data_receiver: Receiver<Packet>) {
-    let mut audio_reader = hound::WavReader::open("sample.wav").unwrap();
-
     let host = cpal::default_host();
 
     let output_device = match host.default_output_device() {
@@ -151,34 +150,4 @@ fn process_audio(
     }
 
     stereo_frames_to_interleaved(&state.stereo, data);
-}
-
-fn write_silence<T: Sample>(data: &mut [T], _: &cpal::OutputCallbackInfo) {
-    for sample in data.iter_mut() {
-        *sample = Sample::EQUILIBRIUM;
-    }
-}
-
-// TODO: Support other types
-// FIXME: Assumes stereo
-fn write_noise(data: &mut Vec<f32>) {
-    for sample in data.iter_mut() {
-        *sample = rand::random_range(-1.0..1.0);
-    }
-}
-
-// TODO: Support other types
-// TODO: Error for mismatched size
-// TODO: Consider returning output instead of writing to it
-fn stereo_frames_to_interleaved(input: &[(f32, f32)], output: &mut [f32]) {
-    for (dst, &(left, right)) in output
-        .chunks_exact_mut(2)
-        .zip(input.iter()) {
-            dst[0] = left;
-            dst[1] = right;
-        }
-}
-
-fn position_to_camera_space(camera: &Camera, position: glam::Vec3) -> glam::Vec3 {
-    camera.rotation * (position - camera.position)
 }
