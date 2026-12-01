@@ -16,7 +16,13 @@ pub struct Vehicle {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Packet {
+pub struct GamePacket {
     pub camera: Camera,
     pub vehicles: Vec<Vehicle>
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+pub enum ControlPacket {
+    Heartbeat,
 }

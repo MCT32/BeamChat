@@ -3,7 +3,7 @@ use std::sync::mpsc::Receiver;
 use cpal::{BufferSize, SampleFormat, StreamConfig, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use log::{debug, error};
 
-use crate::{packet::Packet, util::{stereo_frames_to_interleaved, write_noise}};
+use crate::{packet::GamePacket, util::{stereo_frames_to_interleaved, write_noise}};
 use crate::util::position_to_camera_space;
 
 #[derive(Debug, Clone)]
@@ -26,7 +26,7 @@ impl Default for AudioState {
     }
 }
 
-pub fn audio_thread(game_data_receiver: Receiver<Packet>) {
+pub fn audio_thread(game_data_receiver: Receiver<GamePacket>) {
     let host = cpal::default_host();
 
     let output_device = match host.default_output_device() {

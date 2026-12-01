@@ -1,49 +1,95 @@
-use std::{net::UdpSocket, thread};
+use std::{io::{BufRead, BufReader}, net::{TcpListener, UdpSocket}, thread};
 use env_logger::Env;
 use log::{error, info, trace};
 
-use crate::{audio::audio_thread, packet::Packet};
+use crate::{audio::audio_thread, game::game_thread, packet::{ControlPacket, GamePacket}};
 
 mod packet;
 mod audio;
 mod util;
+mod game;
 
-const HOST: &str = "127.0.0.1:5555";
+const HOST: &str = "127.0.0.1";
+const UDP_PORT: u16 = 5555;
+const TCP_PORT: u16 = 5556;
 
 fn main() {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 
-    let (game_data_sender, game_data_receiver) = std::sync::mpsc::channel::<Packet>();
+    let (game_data_sender, game_data_receiver) = std::sync::mpsc::channel::<GamePacket>();
     let audio_thread = thread::spawn(move || audio_thread(game_data_receiver));
 
-    let socket = match UdpSocket::bind(HOST) {
+    let udp_socket = match UdpSocket::bind((HOST, UDP_PORT)) {
         Ok(socket) => socket,
         Err(err) => {
             error!("Error binding UDP socket: {err}");
             return;
         },
     };
+    let tcp_listener = match TcpListener::bind((HOST, TCP_PORT)) {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!("Error binding TCP listener: {err}");
+            return;
+        },
+    };
     info!("Listening on {HOST}");
+    info!("UDP port: {UDP_PORT}");
+    info!("TCP port: {TCP_PORT}");
 
-    let mut buf = [0u8;1024];
-    loop {
-        match socket.recv(&mut buf) {
-            Ok(size) => {
-                let packet: Packet = match serde_json::from_slice(&buf[..size]) {
-                    Ok(packet) => packet,
-                    Err(err) => {
-                        error!("Invalid JSON line: {err}");
-                        continue;
-                    }
-                };
+    let game_thread = thread::spawn(move || game_thread(udp_socket, game_data_sender));
 
-                trace!("Got packet: {packet:?}");
-                game_data_sender.send(packet).expect("Cannot send data to audio thread, the threat probably paniced");
-            },
+    for stream in tcp_listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
             Err(err) => {
-                error!("Error getting data from stream: {err}");
-                break;
+                error!("Incoming TCP connection failed: {err}");
+                continue;
+            }
+        };
+
+        // Might not matter if this fails
+        let peer = match stream.peer_addr() {
+            Ok(peer_addr) => peer_addr,
+            Err(err) => {
+                error!("Error getting address from connection: {err}");
+                continue;
             },
         };
+
+        info!("New connection: {peer}");
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+
+            match reader.read_line(&mut line) {
+                // Zero bytes means stream has closed
+                Ok(0) => {
+                    info!("TCP stream closed, waiting for new connection...");
+                    break;
+                },
+                Ok(_) => {
+                    let packet: ControlPacket = match serde_json::from_str(line.trim_end()) {
+                        Ok(packet) => packet,
+                        Err(err) => {
+                            error!("Invalid JSON line: {err}");
+                            continue;
+                        }
+                    };
+
+                    trace!("Got control packet: {packet:?}");
+
+                    match packet {
+                        ControlPacket::Heartbeat => trace!("Received heartbeat"),
+                    }
+                },
+                Err(err) => {
+                    error!("Error getting data from stream: {err}");
+                    break;
+                },
+            };
+        }
     }
 }
