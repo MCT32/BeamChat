@@ -1,6 +1,7 @@
 use std::{io::{BufRead, BufReader}, net::{TcpListener, UdpSocket}, thread};
 use env_logger::Env;
 use log::{error, info, trace};
+use clap::Parser;
 
 use crate::{audio::audio_thread, game::game_thread, packet::{ControlPacket, GamePacket}};
 
@@ -13,7 +14,13 @@ const HOST: &str = "127.0.0.1";
 const UDP_PORT: u16 = 5555;
 const TCP_PORT: u16 = 5556;
 
+#[derive(Parser, Debug)]
+struct Cli {
+}
+
 fn main() {
+    let cli = Cli::parse();
+
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 
     let (game_data_sender, game_data_receiver) = std::sync::mpsc::channel::<GamePacket>();
