@@ -232,7 +232,7 @@ fn audio_setup(audio_tx: Sender<Vec<u8>>, audio_rx: Receiver<Vec<u8>>) -> (Strea
     ).unwrap();
 
     let mut decoded_buf = [0i16; BUFFER_SIZE];
-    let output_stream = input_device.build_output_stream(
+    let output_stream = output_device.build_output_stream(
         output_config,
         move |samples: &mut [i16], _callback_info: &OutputCallbackInfo| {
             // TODO: Prevent backlog
