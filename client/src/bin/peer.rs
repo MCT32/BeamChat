@@ -209,7 +209,7 @@ fn audio_setup(audio_tx: Sender<Vec<u8>>, audio_rx: Receiver<Vec<u8>>) -> (Strea
     let mut output_supported_configs_range = output_device.supported_output_configs().unwrap();
     let output_supported_config = output_supported_configs_range.find(|x| {
         x.sample_format() == SampleFormat::I16
-        && x.channels() == 1
+        && (1..=2).contains(&x.channels())
         && x.contains_rate(SAMPLE_RATE)
     }).and_then(|c| c.try_with_sample_rate(SAMPLE_RATE)).unwrap();
     let mut output_config: StreamConfig = output_supported_config.into();
@@ -240,7 +240,12 @@ fn audio_setup(audio_tx: Sender<Vec<u8>>, audio_rx: Receiver<Vec<u8>>) -> (Strea
                 // TODO: Try using FEC
                 if let Ok(n) = decoder.decode(encoded.as_slice(), &mut decoded_buf, false) {
                     assert_eq!(n, decoded_buf.len());
-                    samples.clone_from_slice(&decoded_buf);
+                    let channels = samples.len() / n;
+                    for (sample, decoded) in samples.chunks_exact_mut(channels).zip(decoded_buf) {
+                        for channel in sample {
+                            *channel = decoded;
+                        }
+                    }
                 }
             }
         },
