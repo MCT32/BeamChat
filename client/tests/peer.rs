@@ -1,14 +1,29 @@
-use std::{io, net::{TcpStream, UdpSocket}, time::{Duration, Instant}};
+use std::{collections::HashMap, io, net::{TcpStream, UdpSocket}, sync::mpsc::{Receiver, Sender}, time::{Duration, Instant}};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
+use cpal::{BufferSize, InputCallbackInfo, OutputCallbackInfo, SampleFormat, Stream, StreamConfig, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use log::{debug, info};
-use rtc::{ice::candidate::{Candidate, CandidateConfig}, peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder, configuration::RTCConfigurationBuilder, event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent}, message::{RTCMessage, TaggedRTCMessage}, state::{RTCIceConnectionState, RTCPeerConnectionState}, transport::{CandidateHostConfig, RTCIceCandidate, RTCIceServer}}, sansio::Protocol, shared::{TaggedBytesMut, TransportContext, TransportProtocol}};
+use opus::{Decoder, Encoder};
+use rtc::{ice::candidate::{Candidate, CandidateConfig}, media_stream::MediaStreamTrack, peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder, configuration::{RTCConfigurationBuilder, media_engine::{MIME_TYPE_OPUS, MediaEngine}}, event::{RTCPeerConnectionEvent, RTCTrackEvent}, message::{RTCMessage, TaggedRTCMessage}, state::{RTCIceConnectionState, RTCPeerConnectionState}, transport::{CandidateHostConfig, RTCIceCandidate, RTCIceServer}}, rtp_transceiver::{RTCRtpSenderId, rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind}}, sansio::Protocol, shared::{TaggedBytesMut, TransportContext, TransportProtocol}};
+use uuid::Uuid;
 
 use crate::common::{Packet, SignallingConnection};
 
 mod common;
 
-fn create_pc() -> (RTCPeerConnection, usize) {
+const SAMPLE_RATE: u32 = 48_000;
+const BUFFER_SIZE: usize = ((SAMPLE_RATE as f32) * 0.02) as usize; // 20ms
+
+fn create_pc() -> (RTCPeerConnection, u32, RTCRtpSenderId) {
+    let codec_params = RTCRtpCodecParameters {
+        rtp_codec: create_audio_codec(),
+        payload_type: 111, // not sure what this does
+        ..Default::default()
+    };
+
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_codec(codec_params, RtpCodecKind::Audio).unwrap();
+
     let mut pc = RTCPeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new()
             .with_ice_servers(vec![RTCIceServer {
@@ -17,13 +32,15 @@ fn create_pc() -> (RTCPeerConnection, usize) {
             }])
             .build()
         )
+        .with_media_engine(media_engine)
         .build(Instant::now())
         .unwrap();
 
-    let dc = pc.create_data_channel("data", None).unwrap();
-    let channel_id = dc.id();
+    let track = create_audio_track();
+    let ssrc = track.ssrcs().next().unwrap();
+    let sender_id = pc.add_track(track).unwrap();
 
-    (pc, channel_id)
+    (pc, ssrc, sender_id)
 }
 
 fn create_local_candidate() -> (Candidate, UdpSocket) {
@@ -44,11 +61,127 @@ fn create_local_candidate() -> (Candidate, UdpSocket) {
     (candidate, socket)
 }
 
-fn rtc_event_loop(mut pc: RTCPeerConnection, socket: UdpSocket, channel_id: usize) {
+fn create_audio_codec() -> RTCRtpCodec {
+    RTCRtpCodec {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: SAMPLE_RATE,
+        channels: 1,
+        sdp_fmtp_line: "".to_owned(),
+        rtcp_feedback: vec![],
+    }
+}
+
+fn create_audio_track() -> MediaStreamTrack {
+    MediaStreamTrack::new(
+        "voice".to_string(),
+        Uuid::new_v4().to_string(),
+        "Voice".to_string(),
+        RtpCodecKind::Audio,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(rand::random::<u32>()),
+                ..Default::default()
+            },
+            codec: create_audio_codec(),
+            ..Default::default()
+        }],
+    )
+}
+
+fn audio_setup(audio_tx: Sender<Vec<u8>>, audio_rx: Receiver<Vec<u8>>) -> (Stream, Stream) {
+    let host = cpal::default_host();
+
+    let input_device = host.default_input_device().unwrap();
+    let mut input_supported_configs_range = input_device.supported_input_configs().unwrap();
+    let input_supported_config = input_supported_configs_range.find(|x| {
+        x.sample_format() == SampleFormat::I16
+        && x.channels() == 1
+        && x.contains_rate(SAMPLE_RATE)
+    }).and_then(|c| c.try_with_sample_rate(SAMPLE_RATE)).unwrap();
+    let mut input_config: StreamConfig = input_supported_config.into();
+    input_config.buffer_size = BufferSize::Fixed(BUFFER_SIZE as u32);
+
+    let output_device = host.default_output_device().unwrap();
+    let mut output_supported_configs_range = output_device.supported_output_configs().unwrap();
+    let output_supported_config = output_supported_configs_range.find(|x| {
+        x.sample_format() == SampleFormat::I16
+        && x.channels() == 1
+        && x.contains_rate(SAMPLE_RATE)
+    }).and_then(|c| c.try_with_sample_rate(SAMPLE_RATE)).unwrap();
+    let mut output_config: StreamConfig = output_supported_config.into();
+    output_config.buffer_size = BufferSize::Fixed(BUFFER_SIZE as u32);
+
+    let mut encoder = Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+    let mut decoder = Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+
+    let mut encoded_buf = [0u8; 4000];
+    let input_stream = input_device.build_input_stream(
+        input_config,
+        move |samples: &[i16], _callback_info: &InputCallbackInfo| {
+            let n = encoder.encode(samples, &mut encoded_buf).unwrap();
+
+            let packet = encoded_buf[..n].to_vec();
+            audio_tx.send(packet).unwrap();
+        },
+        |_| {},
+        None
+    ).unwrap();
+
+    let mut decoded_buf = [0i16; BUFFER_SIZE];
+    let output_stream = input_device.build_output_stream(
+        output_config,
+        move |samples: &mut [i16], _callback_info: &OutputCallbackInfo| {
+            // TODO: Prevent backlog
+            if let Ok(encoded) = audio_rx.try_recv() {
+                // TODO: Try using FEC
+                if let Ok(n) = decoder.decode(encoded.as_slice(), &mut decoded_buf, false) {
+                    assert_eq!(n, decoded_buf.len());
+                    samples.clone_from_slice(&decoded_buf);
+                }
+            }
+        },
+        |_| {},
+        None
+    ).unwrap();
+
+    input_stream.play().unwrap();
+    output_stream.play().unwrap();
+
+    (input_stream, output_stream)
+}
+
+fn rtc_event_loop(mut pc: RTCPeerConnection, socket: UdpSocket, ssrc: u32, sender_id: RTCRtpSenderId, audio_tx: Sender<Vec<u8>>, audio_rx: Receiver<Vec<u8>>) {
     let mut buf = [0u8; 2000];
     let local_addr = socket.local_addr().unwrap();
 
+    let mut track_to_receiver = HashMap::new();
+
+    let mut sequence_number = 0;
+    let mut timestamp = 0;
+
     loop {
+        while let Ok(payload) = audio_rx.try_recv() {
+            let packet = rtc::rtp::Packet {
+                payload: Bytes::from(payload),
+                header: rtc::rtp::Header {
+                    version: 2,
+                    payload_type: 111,
+                    sequence_number,
+                    timestamp,
+                    ssrc,
+                    ..Default::default()
+                }
+            };
+
+            pc.rtp_sender(sender_id)
+                .unwrap()
+                .write_rtp(Instant::now(), packet)
+                .unwrap();
+
+            sequence_number += 1;
+            timestamp += BUFFER_SIZE as u32;
+        }
+
         while let Some(msg) = pc.poll_write() {
             socket.send_to(&msg.message, msg.transport.peer_addr).unwrap();
         }
@@ -56,37 +189,29 @@ fn rtc_event_loop(mut pc: RTCPeerConnection, socket: UdpSocket, channel_id: usiz
         while let Some(event) = pc.poll_event() {
             match event {
                 RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(state) => {
-                    println!("ICE Connection State: {state}");
+                    debug!("ICE Connection State: {state}");
                     if state == RTCIceConnectionState::Failed {
                         break;
                     }
                 }
                 RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                    println!("Connection State: {state}");
+                    debug!("Connection State: {state}");
                     if state == RTCPeerConnectionState::Failed {
                         return;
                     }
                 }
                 RTCPeerConnectionEvent::OnDataChannel(dc_event) => {
-                    match dc_event {
-                        RTCDataChannelEvent::OnOpen(opened_id) => {
-                            if opened_id == channel_id {
-                                if let Some(mut dc) = pc.data_channel(channel_id) {
-                                    dc.send_text(Instant::now(), "Hello").unwrap();
-                                }
-                            }
-                        }
-                        _ => println!("Data channel event: {:?}", dc_event),
-                    }
+                    debug!("Data channel event: {:?}", dc_event);
                 }
                 RTCPeerConnectionEvent::OnTrack(track_event) => {
                     match track_event {
                         RTCTrackEvent::OnOpen(init) => {
-                            println!("Track opened: track_id={}, receiver_id={:?}",
+                            debug!("Track opened: track_id={}, receiver_id={:?}",
                                 init.track_id, init.receiver_id);
+                            track_to_receiver.insert(init.track_id.clone(), init.receiver_id);
                         }
                         RTCTrackEvent::OnClose(track_id) => {
-                            println!("Track closed: {track_id}");
+                            debug!("Track closed: {track_id}");
                         }
                         _ => {}
                     }
@@ -97,16 +222,19 @@ fn rtc_event_loop(mut pc: RTCPeerConnection, socket: UdpSocket, channel_id: usiz
 
         while let Some(TaggedRTCMessage { message, .. }) = pc.poll_read() {
             match message {
-                RTCMessage::RtpPacket(track_id, _rtp_packet) => {
-                    println!("Received RTP packet on track {track_id}");
+                RTCMessage::RtpPacket(track_id, rtp_packet) => {
+                    debug!("Received RTP packet on track {track_id}");
                     // Process RTP packet
+
+                    // TODO: Ficgure out how to check track
+                    audio_tx.send(rtp_packet.payload.to_vec()).unwrap();
                 }
                 RTCMessage::RtcpPacket(receiver_id, _rtcp_packets) => {
-                    println!("Received RTCP packets on receiver {:?}", receiver_id);
+                    debug!("Received RTCP packets on receiver {:?}", receiver_id);
                     // Process RTCP packets
                 }
                 RTCMessage::DataChannelMessage(channel_id, message) => {
-                    println!("Received data channel message on channel {:?}, {}", channel_id, String::from_utf8_lossy(&message.data));
+                    debug!("Received data channel message on channel {:?}, {}", channel_id, String::from_utf8_lossy(&message.data));
                     // Process data channel message
                 }
                 // RTCMessage is #[non_exhaustive]: a wildcard arm is required.
@@ -162,7 +290,7 @@ fn peer() {
         Packet::HelloSender => {
             info!("I am a sender");
 
-            let (mut pc, channel_id) = create_pc();
+            let (mut pc, ssrc, sender_id) = create_pc();
 
             // Send offer
             let offer = pc.create_offer(None).unwrap();
@@ -187,12 +315,17 @@ fn peer() {
             debug!("Received receivers's candidate: {candidate:?}");
             pc.add_remote_candidate(candidate).unwrap();
 
-            rtc_event_loop(pc, socket, channel_id);
+            let (rtc_tx, audio_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (audio_tx, rtc_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+
+            let (input_stream, output_stream) = audio_setup(audio_tx, audio_rx);
+
+            rtc_event_loop(pc, socket, ssrc, sender_id, rtc_tx, rtc_rx);
         },
         common::Packet::HelloReceiver => {
             info!("I am a receiver");
 
-            let (mut pc, channel_id) = create_pc();
+            let (mut pc, ssrc, sender_id) = create_pc();
 
             let Packet::Offer(offer) = connection.recv() else {panic!()};
             debug!("Received sender's offer: {offer}");
@@ -216,7 +349,12 @@ fn peer() {
             connection.send(Packet::Candidate(init.clone()));
             debug!("Sent ICE candidate: {init:?}");
 
-            rtc_event_loop(pc, socket, channel_id);
+            let (rtc_tx, audio_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (audio_tx, rtc_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+
+            let (input_stream, output_stream) = audio_setup(audio_tx, audio_rx);
+
+            rtc_event_loop(pc, socket, ssrc, sender_id, rtc_tx, rtc_rx);
         },
         _ => (),
     }

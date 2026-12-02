@@ -29,22 +29,26 @@
               # Rust libs
               pkg-config
               alsa-lib
+              cmake
 
               (vscode-with-extensions.override {
                 vscode = vscodium;
-                vscodeExtensions = with vscode-extensions; [
-                  dbaeumer.vscode-eslint
-                  prettier.prettier-vscode
-                  svelte.svelte-vscode
-                  rust-lang.rust-analyzer
-                ] ++ pkgs.vscode-utils.extensionsFromVscodeMarketplace [
-                  {
-                    name = "vscode-teal";
-                    publisher = "pdesaulniers";
-                    version = "0.11.0";
-                    sha256 = "sha256-idIXnJ5NedwYwuEBPjKc7+UWztodpFboSSfp+oFFNic=";
-                  }
-                ];
+                vscodeExtensions =
+                  with vscode-extensions;
+                  [
+                    dbaeumer.vscode-eslint
+                    prettier.prettier-vscode
+                    svelte.svelte-vscode
+                    rust-lang.rust-analyzer
+                  ]
+                  ++ pkgs.vscode-utils.extensionsFromVscodeMarketplace [
+                    {
+                      name = "vscode-teal";
+                      publisher = "pdesaulniers";
+                      version = "0.11.0";
+                      sha256 = "sha256-idIXnJ5NedwYwuEBPjKc7+UWztodpFboSSfp+oFFNic=";
+                    }
+                  ];
               })
             ];
           };
