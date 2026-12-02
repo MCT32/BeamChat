@@ -1,11 +1,13 @@
-use std::{collections::HashMap, io, net::{TcpStream, UdpSocket}, sync::mpsc::{Receiver, Sender}, time::{Duration, Instant}};
+use std::{collections::HashMap, io, net::{TcpStream, ToSocketAddrs, UdpSocket}, sync::mpsc::{Receiver, Sender}, time::{Duration, Instant}};
 
 use bytes::{Bytes, BytesMut};
 use cpal::{BufferSize, InputCallbackInfo, OutputCallbackInfo, SampleFormat, Stream, StreamConfig, traits::{DeviceTrait, HostTrait, StreamTrait}};
-use log::{debug, info};
+use env_logger::Env;
+use log::{debug, error, info, trace};
 use opus::{Decoder, Encoder};
-use rtc::{ice::candidate::{Candidate, CandidateConfig}, media_stream::MediaStreamTrack, peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder, configuration::{RTCConfigurationBuilder, media_engine::{MIME_TYPE_OPUS, MediaEngine}}, event::{RTCPeerConnectionEvent, RTCTrackEvent}, message::{RTCMessage, TaggedRTCMessage}, state::{RTCIceConnectionState, RTCPeerConnectionState}, transport::{CandidateHostConfig, RTCIceCandidate, RTCIceServer}}, rtp_transceiver::{RTCRtpSenderId, rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind}}, sansio::Protocol, shared::{TaggedBytesMut, TransportContext, TransportProtocol}};
+use rtc::{ice::candidate::{Candidate, CandidateConfig}, media_stream::MediaStreamTrack, peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder, configuration::{RTCConfigurationBuilder, media_engine::{MIME_TYPE_OPUS, MediaEngine}}, event::{RTCPeerConnectionEvent, RTCTrackEvent}, message::{RTCMessage, TaggedRTCMessage}, state::{RTCIceConnectionState, RTCPeerConnectionState}, transport::{CandidateHostConfig, CandidatePeerReflexiveConfig, RTCIceCandidate, RTCIceServer}}, rtp_transceiver::{RTCRtpSenderId, rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind}}, sansio::Protocol, shared::{TaggedBytesMut, TransportContext, TransportProtocol}, stun::{agent::StunEvent, client::{ClientBuilder, TaggedMessage}, message::{BINDING_REQUEST, Getter, TransactionId}, xoraddr::XorMappedAddress}};
 use uuid::Uuid;
+use clap::Parser;
 
 use crate::common::{Packet, SignallingConnection};
 
@@ -13,6 +15,12 @@ mod common;
 
 const SAMPLE_RATE: u32 = 48_000;
 const BUFFER_SIZE: usize = ((SAMPLE_RATE as f32) * 0.02) as usize; // 20ms
+
+#[derive(Parser, Debug)]
+struct Args {
+    signal_addr: String,
+    signal_port: u16,
+}
 
 fn create_pc() -> (RTCPeerConnection, u32, RTCRtpSenderId) {
     let codec_params = RTCRtpCodecParameters {
@@ -43,13 +51,17 @@ fn create_pc() -> (RTCPeerConnection, u32, RTCRtpSenderId) {
     (pc, ssrc, sender_id)
 }
 
-fn create_local_candidate() -> (Candidate, UdpSocket) {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let candidate = CandidateHostConfig {
+fn create_local_candidates() -> (Vec<Candidate>, UdpSocket) {
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let local_addr = socket.local_addr().unwrap();
+
+    let mut candidates = Vec::new();
+
+    let host_candidate = CandidateHostConfig {
         base_config: CandidateConfig {
             network: "udp".to_string(),
-            address: "127.0.0.1".to_string(),
-            port: socket.local_addr().unwrap().port(),
+            address: local_addr.ip().to_string(),
+            port: local_addr.port(),
             component: 1,
             ..Default::default()
         },
@@ -57,8 +69,100 @@ fn create_local_candidate() -> (Candidate, UdpSocket) {
     }
         .new_candidate_host()
         .unwrap();
+    candidates.push(host_candidate.clone());
 
-    (candidate, socket)
+    // STUN
+    // https://github.com/webrtc-rs/rtc/blob/master/examples/trickle-ice/trickle-ice.rs
+    let transport_context = TransportContext {
+        local_addr,
+        peer_addr: "stun.l.google.com:19302".to_socket_addrs().unwrap().find(|a| a.is_ipv4()).unwrap(),
+        transport_protocol: TransportProtocol::UDP,
+        ..Default::default()
+    };
+    let mut client = ClientBuilder::new().build(
+        Instant::now(),
+        local_addr,
+        transport_context.peer_addr,
+        TransportProtocol::UDP,
+    ).unwrap();
+    let mut msg = rtc::stun::message::Message::new();
+    msg.build(&[Box::<TransactionId>::default(), Box::new(BINDING_REQUEST)]).unwrap();
+
+    client.handle_write(TaggedMessage {
+        now: Instant::now(),
+        message: msg,
+    }).unwrap();
+
+    let mut buf = [0u8; 2000];
+
+    loop {
+        while let Some(transmit) = client.poll_write() {
+            socket.send_to(&transmit.message, transmit.transport.peer_addr).unwrap();
+        }
+
+        let mut close_stun = false;
+        while let Some(event) = client.poll_event() {
+            trace!("Stun event: {event:?}");
+            match event {
+                StunEvent::Message(msg) => {
+                    let mut xor_addr = XorMappedAddress::default();
+                    if xor_addr.get_from(&msg).is_ok() {
+                        debug!("Got STUN response: {}", xor_addr);
+
+                        let stun_candidate = CandidatePeerReflexiveConfig {
+                            base_config: CandidateConfig {
+                                network: "udp".to_owned(),
+                                address: xor_addr.ip.to_string(),
+                                port: xor_addr.port,
+                                component: 1,
+                                ..Default::default()
+                            },
+                            rel_addr: host_candidate.addr().to_string(),
+                            rel_port: local_addr.port(),
+                            ..Default::default()
+                        }
+                            .new_candidate_peer_reflexive().unwrap();
+
+                        candidates.push(stun_candidate);
+
+                        close_stun = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if close_stun {
+            client.close().unwrap();
+            break;
+        }
+
+        socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+
+        match socket.recv_from(&mut buf) {
+            Ok((n, peer_addr)) => {
+                client.handle_read(TaggedBytesMut {
+                    now: Instant::now(),
+                    transport: TransportContext {
+                        local_addr,
+                        peer_addr,
+                        ecn: None,
+                        transport_protocol: TransportProtocol::UDP,
+                    },
+                    message: BytesMut::from(&buf[..n]),
+                }).unwrap();
+            }
+            Err(e) if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {
+                client.handle_timeout(Instant::now()).unwrap();
+            }
+            Err(_e) => panic!(),
+        }
+    }
+
+    (candidates, socket)
 }
 
 fn create_audio_codec() -> RTCRtpCodec {
@@ -278,11 +382,12 @@ fn rtc_event_loop(mut pc: RTCPeerConnection, socket: UdpSocket, ssrc: u32, sende
     }
 }
 
-#[test]
-fn peer() {
-    env_logger::builder().is_test(true).init();
+fn main() {
+    let cli = Args::parse();
 
-    let stream = TcpStream::connect("127.0.0.1:6666").unwrap();
+    env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
+
+    let stream = TcpStream::connect((cli.signal_addr, cli.signal_port)).unwrap();
 
     let mut connection = SignallingConnection::new(stream);
 
@@ -304,16 +409,22 @@ fn peer() {
             pc.set_remote_description(Instant::now(), answer).unwrap();
 
             // TODO: STUN candidate
-            let (candidate, socket) = create_local_candidate();
+            let (candidates, socket) = create_local_candidates();
 
-            let init = RTCIceCandidate::from(&candidate).to_json().unwrap();
-            pc.add_local_candidate(init.clone()).unwrap();
-            connection.send(Packet::Candidate(init.clone()));
-            debug!("Sent ICE candidate: {init:?}");
+            let mut candidate_inits = vec![];
+            for candidate in &candidates {
+                let init = RTCIceCandidate::from(candidate).to_json().unwrap();
+                pc.add_local_candidate(init.clone()).unwrap();
+                candidate_inits.push(init);
+            }
+            connection.send(Packet::Candidates(candidate_inits.clone()));
+            debug!("Sent ICE candidates: {candidate_inits:?}");
 
-            let Packet::Candidate(candidate) = connection.recv() else {panic!()};
-            debug!("Received receivers's candidate: {candidate:?}");
-            pc.add_remote_candidate(candidate).unwrap();
+            let Packet::Candidates(candidates) = connection.recv() else {panic!()};
+            debug!("Received receivers's candidates: {candidates:?}");
+            for candidate in candidates {
+                pc.add_remote_candidate(candidate).unwrap();
+            }
 
             let (rtc_tx, audio_rx) = std::sync::mpsc::channel::<Vec<u8>>();
             let (audio_tx, rtc_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -337,17 +448,23 @@ fn peer() {
             connection.send(Packet::Answer(answer.clone()));
             debug!("Sent answer: {answer}");
 
-            let Packet::Candidate(candidate) = connection.recv() else {panic!()};
-            debug!("Received sender's candidate: {candidate:?}");
-            pc.add_remote_candidate(candidate).unwrap();
+            let Packet::Candidates(candidates) = connection.recv() else {panic!()};
+            debug!("Received sender's candidates: {candidates:?}");
+            for candidate in candidates {
+                pc.add_remote_candidate(candidate).unwrap();
+            }
 
             // TODO: STUN candidate
-            let (candidate, socket) = create_local_candidate();
+            let (candidates, socket) = create_local_candidates();
 
-            let init = RTCIceCandidate::from(&candidate).to_json().unwrap();
-            pc.add_local_candidate(init.clone()).unwrap();
-            connection.send(Packet::Candidate(init.clone()));
-            debug!("Sent ICE candidate: {init:?}");
+            let mut candidate_inits = vec![];
+            for candidate in &candidates {
+                let init = RTCIceCandidate::from(candidate).to_json().unwrap();
+                pc.add_local_candidate(init.clone()).unwrap();
+                candidate_inits.push(init);
+            }
+            connection.send(Packet::Candidates(candidate_inits.clone()));
+            debug!("Sent ICE candidates: {candidate_inits:?}");
 
             let (rtc_tx, audio_rx) = std::sync::mpsc::channel::<Vec<u8>>();
             let (audio_tx, rtc_rx) = std::sync::mpsc::channel::<Vec<u8>>();

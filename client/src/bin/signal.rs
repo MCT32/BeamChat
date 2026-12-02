@@ -1,16 +1,17 @@
 use std::{net::{Shutdown, TcpListener}, sync::mpsc, thread};
 
+use env_logger::Env;
 use log::{debug, info};
 
 use crate::common::{Packet, SignallingConnection};
 
 mod common;
 
-#[test]
-fn signal() {
-    env_logger::builder().is_test(true).init();
+fn main() {
+    env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 
     let listener = TcpListener::bind("0.0.0.0:6666").unwrap();
+    info!("Listening on {}", listener.local_addr().unwrap());
 
     let (receiver_tx, sender_rx) = mpsc::channel::<Packet>();
     let (sender_tx, receiver_rx) = mpsc::channel::<Packet>();
@@ -29,12 +30,12 @@ fn signal() {
         debug!("Relaying offer from receiver: {answer}");
         receiver_tx.send(Packet::Answer(answer)).unwrap();
 
-        let Packet::Candidate(candidate) = receiver_rx.recv().unwrap() else {panic!()};
-        connection.send(Packet::Candidate(candidate));
+        let Packet::Candidates(candidates) = receiver_rx.recv().unwrap() else {panic!()};
+        connection.send(Packet::Candidates(candidates));
 
-        let Packet::Candidate(candidate) = connection.recv() else {panic!()};
-        debug!("Relaying candidate from receiver: {candidate:?}");
-        receiver_tx.send(Packet::Candidate(candidate)).unwrap();
+        let Packet::Candidates(candidates) = connection.recv() else {panic!()};
+        debug!("Relaying candidate from receiver: {candidates:?}");
+        receiver_tx.send(Packet::Candidates(candidates)).unwrap();
     });
 
     let (sender_stream, _) = listener.accept().unwrap();
@@ -51,12 +52,12 @@ fn signal() {
         let Packet::Answer(answer) = sender_rx.recv().unwrap() else {panic!()};
         connection.send(Packet::Answer(answer));
 
-        let Packet::Candidate(candidate) = connection.recv() else {panic!()};
-        debug!("Relaying candidate from sender: {candidate:?}");
-        sender_tx.send(Packet::Candidate(candidate)).unwrap();
+        let Packet::Candidates(candidates) = connection.recv() else {panic!()};
+        debug!("Relaying candidate from sender: {candidates:?}");
+        sender_tx.send(Packet::Candidates(candidates)).unwrap();
 
-        let Packet::Candidate(candidate) = sender_rx.recv().unwrap() else {panic!()};
-        connection.send(Packet::Candidate(candidate));
+        let Packet::Candidates(candidates) = sender_rx.recv().unwrap() else {panic!()};
+        connection.send(Packet::Candidates(candidates));
     });
 
     for stream in listener.incoming() {

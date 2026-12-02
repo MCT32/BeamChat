@@ -9,7 +9,7 @@ pub enum Packet {
     HelloReceiver,
     Offer(RTCSessionDescription),
     Answer(RTCSessionDescription),
-    Candidate(RTCIceCandidateInit),
+    Candidates(Vec<RTCIceCandidateInit>),
 }
 
 pub struct SignallingConnection {
